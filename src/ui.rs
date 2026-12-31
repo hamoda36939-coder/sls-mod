@@ -64,7 +64,7 @@ fn screen_size() -> (f32, f32) {
 
 /// Clone the game's own Text object into `parent`, anchored top-right at
 /// (-x, -y) with the given size, showing `text`.
-fn spawn_text(template: &Object, parent: &Object, x: f32, y: f32, w: f32, h: f32, text: &str) -> Option<Object> {
+fn spawn_text(template: Object, parent: Object, x: f32, y: f32, w: f32, h: f32, text: &str) -> Option<Object> {
     let obj_cls = Class::find("UnityEngine.Object").ok()?;
     let clone = obj_cls
         .invoke_static::<Object>("Instantiate", (template,))
@@ -112,11 +112,11 @@ impl Overlay {
             .get::<Object>("parent")
             .ok()?;
 
-        let gear = spawn_text(&template, &parent, BTN / 2.0 + 12.0, BTN / 2.0 + 12.0, BTN, BTN, "SET")?;
+        let gear = spawn_text(template, parent, BTN / 2.0 + 12.0, BTN / 2.0 + 12.0, BTN, BTN, "SET")?;
         let mut rows: [Option<Object>; 3] = [None, None, None];
         for i in 0..3 {
             let y = BTN + 24.0 + (i as f32) * (BTN * 0.62 + GAP) + BTN * 0.31;
-            let r = spawn_text(&template, &parent, 12.0 + 190.0, y, 380.0, BTN * 0.62, "---")?;
+            let r = spawn_text(template, parent, 12.0 + 190.0, y, 380.0, BTN * 0.62, "---")?;
             let _ = r.get::<Object>("gameObject").ok()?.invoke_void("SetActive", (false,));
             rows[i] = Some(r);
         }
