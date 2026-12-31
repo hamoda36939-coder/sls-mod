@@ -7,6 +7,7 @@
 //! Toggles live in a plain text file the user can edit:
 //!   /sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod.cfg
 //!
+//!   enabled=1      master switch: 0 = pass does nothing at all
 //!   grade=1        colour grading on/off
 //!   vignette=0     vignette on/off
 //!   bloom=0        bloom on/off (reserved, not wired yet)
@@ -25,6 +26,7 @@ pub const CFG_PATH: &str =
 
 #[derive(Clone, Copy)]
 pub struct Config {
+    pub enabled: bool,
     pub grade: bool,
     pub vignette: bool,
     pub bloom: bool,
@@ -38,6 +40,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            enabled: true,
             grade: true,
             vignette: false,
             bloom: false,
@@ -74,6 +77,7 @@ pub fn load_config() -> Config {
             None => continue,
         };
         match k.trim() {
+            "enabled" => c.enabled = flag(v),
             "grade" => c.grade = flag(v),
             "vignette" => c.vignette = flag(v),
             "bloom" => c.bloom = flag(v),
@@ -141,6 +145,7 @@ gl_fns! {
     glDisable: unsafe extern "C" fn(u32),
     glGetError: unsafe extern "C" fn() -> u32,
     glActiveTexture: unsafe extern "C" fn(u32),
+    glIsEnabled: unsafe extern "C" fn(u32) -> u8,
 }
 
 extern "C" {
@@ -171,6 +176,60 @@ const GL_BLEND: u32 = 0x0BE2;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_DEPTH_TEST: u32 = 0x0B71;
 const GL_CULL_FACE: u32 = 0x0B44;
+const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
+const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
+const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
+const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
+
+#[derive(Clone, Copy, Default)]
+struct SavedState {
+    blend: bool,
+    scissor: bool,
+    depth: bool,
+    cull: bool,
+    viewport: [i32; 4],
+    active_texture: i32,
+    program: i32,
+    fbo: i32,
+    vao: i32,
+    tex: i32,
+}
+
+unsafe fn save_state(gl: &Gl) -> SavedState {
+    let mut st = SavedState::default();
+    st.blend = (gl.glIsEnabled)(GL_BLEND) != 0;
+    st.scissor = (gl.glIsEnabled)(GL_SCISSOR_TEST) != 0;
+    st.depth = (gl.glIsEnabled)(GL_DEPTH_TEST) != 0;
+    st.cull = (gl.glIsEnabled)(GL_CULL_FACE) != 0;
+    (gl.glGetIntegerv)(GL_VIEWPORT, st.viewport.as_mut_ptr());
+    let mut v: i32 = 0;
+    (gl.glGetIntegerv)(GL_ACTIVE_TEXTURE, &mut v); st.active_texture = v;
+    (gl.glGetIntegerv)(GL_CURRENT_PROGRAM, &mut v); st.program = v;
+    (gl.glGetIntegerv)(GL_FRAMEBUFFER_BINDING, &mut v); st.fbo = v;
+    (gl.glGetIntegerv)(GL_VERTEX_ARRAY_BINDING, &mut v); st.vao = v;
+    (gl.glGetIntegerv)(GL_TEXTURE_BINDING_2D, &mut v); st.tex = v;
+    st
+}
+
+unsafe fn restore_state(gl: &Gl, st: &SavedState) {
+    if st.blend { gl_enable(gl, GL_BLEND); } else { (gl.glDisable)(GL_BLEND); }
+    if st.scissor { gl_enable(gl, GL_SCISSOR_TEST); } else { (gl.glDisable)(GL_SCISSOR_TEST); }
+    if st.depth { gl_enable(gl, GL_DEPTH_TEST); } else { (gl.glDisable)(GL_DEPTH_TEST); }
+    if st.cull { gl_enable(gl, GL_CULL_FACE); } else { (gl.glDisable)(GL_CULL_FACE); }
+    (gl.glActiveTexture)(st.active_texture as u32);
+    (gl.glBindTexture)(GL_TEXTURE_2D, st.tex as u32);
+    (gl.glBindVertexArray)(st.vao as u32);
+    (gl.glUseProgram)(st.program as u32);
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, st.fbo as u32);
+    (gl.glViewport)(st.viewport[0], st.viewport[1], st.viewport[2], st.viewport[3]);
+}
+
+unsafe fn gl_enable(gl: &Gl, cap: u32) {
+    // glEnable shares the signature of glDisable
+    let f: unsafe extern "C" fn(u32) = std::mem::transmute(gl.glDisable);
+    f(cap);
+}
 
 const VS: &str = r#"#version 300 es
 out vec2 vUV;
@@ -306,7 +365,7 @@ unsafe fn ensure_targets(gl: &Gl, w: i32, h: i32) -> bool {
 
 /// The pass itself. Runs before the real swap.
 unsafe fn run_pass(gl: &Gl, cfg: &Config) {
-    if !cfg.grade && !cfg.vignette {
+    if !cfg.enabled || (!cfg.grade && !cfg.vignette) {
         return;
     }
     let mut vp = [0i32; 4];
@@ -315,6 +374,7 @@ unsafe fn run_pass(gl: &Gl, cfg: &Config) {
     if w < 32 || h < 32 {
         return;
     }
+    let saved = save_state(gl);
     if PROG == 0 {
         PROG = match build_program(gl) {
             Some(p) => p,
@@ -363,8 +423,7 @@ unsafe fn run_pass(gl: &Gl, cfg: &Config) {
     (gl.glUniform1f)(U[6], cfg.vignette_strength);
     (gl.glUniform1f)(U[7], if cfg.grade { 1.0 } else { 0.0 });
     (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
-    (gl.glBindVertexArray)(0);
-    (gl.glUseProgram)(0);
+    restore_state(gl, &saved);
 }
 
 
