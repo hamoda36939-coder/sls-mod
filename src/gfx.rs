@@ -35,6 +35,8 @@ pub struct Config {
     pub gamma: f32,
     pub gain: f32,
     pub vignette_strength: f32,
+    pub bloom_threshold: f32,
+    pub bloom_strength: f32,
 }
 
 impl Default for Config {
@@ -49,6 +51,8 @@ impl Default for Config {
             gamma: 1.0,
             gain: 1.0,
             vignette_strength: 0.55,
+            bloom_threshold: 0.8,
+            bloom_strength: 0.35,
         }
     }
 }
@@ -86,6 +90,8 @@ pub fn load_config() -> Config {
             "gamma" => c.gamma = num(v, c.gamma).max(0.2),
             "gain" => c.gain = num(v, c.gain),
             "vignette_strength" => c.vignette_strength = num(v, c.vignette_strength),
+            "bloom_threshold" => c.bloom_threshold = num(v, c.bloom_threshold),
+            "bloom_strength" => c.bloom_strength = num(v, c.bloom_strength),
             _ => {}
         }
     }
@@ -177,6 +183,7 @@ const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_DEPTH_TEST: u32 = 0x0B71;
 const GL_CULL_FACE: u32 = 0x0B44;
 const GL_ACTIVE_TEXTURE: u32 = 0x84E0;
+const GL_TEXTURE1: u32 = 0x84C1;
 const GL_CURRENT_PROGRAM: u32 = 0x8B8D;
 const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
 const GL_VERTEX_ARRAY_BINDING: u32 = 0x85B5;
@@ -251,6 +258,8 @@ uniform float uGain;
 uniform float uVignette;
 uniform float uVigStrength;
 uniform float uGrade;
+uniform sampler2D uBloomTex;
+uniform float uBloomStrength;
 out vec4 fragColor;
 
 vec3 filmic(vec3 x) {
@@ -259,6 +268,9 @@ vec3 filmic(vec3 x) {
 
 void main() {
     vec3 c = texture(uTex, vUV).rgb;
+    if (uBloomStrength > 0.001) {
+        c += texture(uBloomTex, vUV).rgb * uBloomStrength;
+    }
     if (uGrade > 0.5) {
         c = c * uGain + uLift * (1.0 - c);
         c = pow(max(c, vec3(0.0)), vec3(1.0 / max(uGamma, 0.2)));
@@ -287,7 +299,7 @@ static mut FBO: u32 = 0;
 static mut VAO: u32 = 0;
 static mut TEX_W: i32 = 0;
 static mut TEX_H: i32 = 0;
-static mut U: [i32; 8] = [0; 8];
+static mut U: [i32; 10] = [0; 10];
 
 type SwapFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
 static mut ORIG_SWAP: Option<SwapFn> = None;
@@ -309,6 +321,20 @@ unsafe fn compile(gl: &Gl, kind: u32, src: &str) -> Option<u32> {
         return None;
     }
     Some(sh)
+}
+
+unsafe fn build_program_src(gl: &Gl, vs_src: &str, fs_src: &str) -> Option<u32> {
+    let vs = compile(gl, GL_VERTEX_SHADER, vs_src)?;
+    let fs = compile(gl, GL_FRAGMENT_SHADER, fs_src)?;
+    let p = (gl.glCreateProgram)();
+    if p == 0 { return None; }
+    (gl.glAttachShader)(p, vs);
+    (gl.glAttachShader)(p, fs);
+    (gl.glLinkProgram)(p);
+    let mut ok: i32 = 0;
+    (gl.glGetProgramiv)(p, GL_LINK_STATUS, &mut ok);
+    if ok == 0 { return None; }
+    Some(p)
 }
 
 unsafe fn build_program(gl: &Gl) -> Option<u32> {
@@ -391,6 +417,8 @@ unsafe fn run_pass(gl: &Gl, cfg: &Config) {
         U[5] = uniform(gl, PROG, "uVignette");
         U[6] = uniform(gl, PROG, "uVigStrength");
         U[7] = uniform(gl, PROG, "uGrade");
+        U[8] = uniform(gl, PROG, "uBloomTex");
+        U[9] = uniform(gl, PROG, "uBloomStrength");
         if VAO == 0 {
             (gl.glGenVertexArrays)(1, &mut VAO);
         }
@@ -403,6 +431,16 @@ unsafe fn run_pass(gl: &Gl, cfg: &Config) {
     // 1. copy the finished frame out of the default framebuffer
     (gl.glBindTexture)(GL_TEXTURE_2D, TEX);
     (gl.glCopyTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, w, h, 0);
+
+    // 1b. optional bloom chain, rendered into BLOOM.tex_a
+    let mut bloom_strength = 0.0f32;
+    if cfg.bloom && bloom_render(gl, cfg, TEX, w, h) {
+        bloom_strength = cfg.bloom_strength;
+        (gl.glActiveTexture)(GL_TEXTURE1);
+        (gl.glBindTexture)(GL_TEXTURE_2D, BLOOM.tex_a);
+        (gl.glActiveTexture)(GL_TEXTURE0);
+        (gl.glBindTexture)(GL_TEXTURE_2D, TEX);
+    }
 
     // 2. draw it back with the grade applied
     (gl.glDisable)(GL_BLEND);
@@ -422,10 +460,150 @@ unsafe fn run_pass(gl: &Gl, cfg: &Config) {
     (gl.glUniform1f)(U[5], if cfg.vignette { 1.0 } else { 0.0 });
     (gl.glUniform1f)(U[6], cfg.vignette_strength);
     (gl.glUniform1f)(U[7], if cfg.grade { 1.0 } else { 0.0 });
+    (gl.glUniform1i)(U[8], 1);
+    (gl.glUniform1f)(U[9], bloom_strength);
     (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
     restore_state(gl, &saved);
 }
 
+
+
+// ---------------------------------------------------------------- bloom
+
+const PREFILTER_FS: &str = r#"#version 300 es
+precision mediump float;
+in vec2 vUV;
+uniform sampler2D uTex;
+uniform float uThreshold;
+out vec4 fragColor;
+void main() {
+    vec3 c = texture(uTex, vUV).rgb;
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float k = max(l - uThreshold, 0.0) / max(l, 1e-4);
+    fragColor = vec4(c * k, 1.0);
+}
+"#;
+
+const BLUR_FS: &str = r#"#version 300 es
+precision mediump float;
+in vec2 vUV;
+uniform sampler2D uTex;
+uniform vec2 uDir;
+out vec4 fragColor;
+void main() {
+    vec3 s = texture(uTex, vUV).rgb * 0.227027;
+    s += texture(uTex, vUV + uDir * 1.384615).rgb * 0.316216;
+    s += texture(uTex, vUV - uDir * 1.384615).rgb * 0.316216;
+    s += texture(uTex, vUV + uDir * 3.230769).rgb * 0.070270;
+    s += texture(uTex, vUV - uDir * 3.230769).rgb * 0.070270;
+    fragColor = vec4(s, 1.0);
+}
+"#;
+
+struct Bloom {
+    tex_a: u32,
+    tex_b: u32,
+    fbo_a: u32,
+    fbo_b: u32,
+    w: i32,
+    h: i32,
+    pre: u32,
+    blur: u32,
+    u_pre_tex: i32,
+    u_pre_thr: i32,
+    u_blur_tex: i32,
+    u_blur_dir: i32,
+    failed: bool,
+}
+
+static mut BLOOM: Bloom = Bloom {
+    tex_a: 0, tex_b: 0, fbo_a: 0, fbo_b: 0, w: 0, h: 0,
+    pre: 0, blur: 0, u_pre_tex: -1, u_pre_thr: -1, u_blur_tex: -1, u_blur_dir: -1,
+    failed: false,
+};
+
+unsafe fn bloom_ready(gl: &Gl, w: i32, h: i32) -> bool {
+    if BLOOM.failed {
+        return false;
+    }
+    let (hw, hh) = ((w / 2).max(16), (h / 2).max(16));
+    if BLOOM.pre == 0 {
+        BLOOM.pre = match build_program_src(gl, VS, PREFILTER_FS) {
+            Some(p) => p,
+            None => { BLOOM.failed = true; log::warn!("sls-mod: bloom prefilter failed"); return false; }
+        };
+        BLOOM.blur = match build_program_src(gl, VS, BLUR_FS) {
+            Some(p) => p,
+            None => { BLOOM.failed = true; log::warn!("sls-mod: bloom blur failed"); return false; }
+        };
+        BLOOM.u_pre_tex = uniform(gl, BLOOM.pre, "uTex");
+        BLOOM.u_pre_thr = uniform(gl, BLOOM.pre, "uThreshold");
+        BLOOM.u_blur_tex = uniform(gl, BLOOM.blur, "uTex");
+        BLOOM.u_blur_dir = uniform(gl, BLOOM.blur, "uDir");
+        (gl.glGenTextures)(1, &mut BLOOM.tex_a);
+        (gl.glGenTextures)(1, &mut BLOOM.tex_b);
+        (gl.glGenFramebuffers)(1, &mut BLOOM.fbo_a);
+        (gl.glGenFramebuffers)(1, &mut BLOOM.fbo_b);
+    }
+    if BLOOM.tex_a == 0 || BLOOM.fbo_a == 0 {
+        BLOOM.failed = true;
+        return false;
+    }
+    if BLOOM.w != hw || BLOOM.h != hh {
+        for (tex, fbo) in [(BLOOM.tex_a, BLOOM.fbo_a), (BLOOM.tex_b, BLOOM.fbo_b)] {
+            (gl.glBindTexture)(GL_TEXTURE_2D, tex);
+            (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA as i32, hw, hh, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+            (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+            (gl.glBindFramebuffer)(GL_FRAMEBUFFER, fbo);
+            (gl.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            if (gl.glCheckFramebufferStatus)(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
+                BLOOM.failed = true;
+                log::warn!("sls-mod: bloom fbo incomplete");
+                (gl.glBindFramebuffer)(GL_FRAMEBUFFER, 0);
+                return false;
+            }
+        }
+        BLOOM.w = hw;
+        BLOOM.h = hh;
+    }
+    true
+}
+
+/// Render the bloom chain into BLOOM.tex_a. Leaves the FBO bound to 0.
+unsafe fn bloom_render(gl: &Gl, cfg: &Config, base_tex: u32, w: i32, h: i32) -> bool {
+    if !bloom_ready(gl, w, h) {
+        return false;
+    }
+    let (hw, hh) = (BLOOM.w, BLOOM.h);
+    (gl.glBindVertexArray)(VAO);
+    // prefilter: full-res base -> half-res A
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, BLOOM.fbo_a);
+    (gl.glViewport)(0, 0, hw, hh);
+    (gl.glUseProgram)(BLOOM.pre);
+    (gl.glActiveTexture)(GL_TEXTURE0);
+    (gl.glBindTexture)(GL_TEXTURE_2D, base_tex);
+    (gl.glUniform1i)(BLOOM.u_pre_tex, 0);
+    (gl.glUniform1f)(BLOOM.u_pre_thr, cfg.bloom_threshold);
+    (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+    // blur horizontal A -> B
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, BLOOM.fbo_b);
+    (gl.glUseProgram)(BLOOM.blur);
+    (gl.glBindTexture)(GL_TEXTURE_2D, BLOOM.tex_a);
+    (gl.glUniform1i)(BLOOM.u_blur_tex, 0);
+    (gl.glUniform2f)(BLOOM.u_blur_dir, 1.0 / hw as f32, 0.0);
+    (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+    // blur vertical B -> A
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, BLOOM.fbo_a);
+    (gl.glBindTexture)(GL_TEXTURE_2D, BLOOM.tex_b);
+    (gl.glUniform2f)(BLOOM.u_blur_dir, 0.0, 1.0 / hh as f32);
+    (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, 0);
+    (gl.glViewport)(0, 0, w, h);
+    true
+}
 
 unsafe extern "C" fn swap_hook(dpy: *mut c_void, surf: *mut c_void) -> u32 {
     if !DISABLED.load(Ordering::Relaxed) {
