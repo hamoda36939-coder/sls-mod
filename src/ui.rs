@@ -1,7 +1,7 @@
 //! In-game settings overlay.
 //!
-//! Four cloned UI Text elements: a small "SET" button and three rows that
-//! toggle the passes. Nothing is built from scratch - the Text template is
+//! Five cloned UI Text elements: a small "SET" button, three rows that toggle
+//! the passes, and one row that opens the games page. Nothing is built from scratch - the Text template is
 //! cloned from one the game already renders, so font, material and canvas
 //! are the game's own.
 //!
@@ -25,6 +25,8 @@ pub struct Overlay {
     pub open: bool,
     gear: Option<Object>,
     rows: [Option<Object>; 4],
+    frames: u32,
+    checked: bool,
 }
 
 static WARNED: AtomicBool = AtomicBool::new(false);
@@ -92,7 +94,7 @@ fn refresh(cfg: &mut gfx::Config, rows: &[Option<Object>; 4]) {
         format!("COLOUR {}", if cfg.grade { "ON" } else { "OFF" }),
         format!("BLOOM {}", if cfg.bloom { "ON" } else { "OFF" }),
         format!("VIGNETTE {}", if cfg.vignette { "ON" } else { "OFF" }),
-        String::from("WEB DEMO"),
+        String::from("GAMES"),
     ];
     for (i, row) in rows.iter().enumerate() {
         if let Some(o) = row {
@@ -121,15 +123,39 @@ impl Overlay {
             let _ = r.get::<Object>("gameObject").ok()?.invoke_void("SetActive", (false,));
             rows[i] = Some(r);
         }
-        let wv = crate::android::init(crate::android::DEMO_HTML);
-        gfx::note("webview", if wv { "ok" } else { "failed" });
-        log::info!("sls-mod: overlay installed (webview={})", wv);
-        Some(Overlay { installed: true, open: false, gear: Some(gear), rows })
+        let ok = crate::android::init();
+        log::info!("sls-mod: overlay installed (webview init={})", ok);
+        Some(Overlay { installed: true, open: false, gear: Some(gear), rows, frames: 0, checked: false })
     }
 
     /// Called once per frame from the swap hook.
     pub fn tick(&mut self, cfg: &mut gfx::Config) {
-        if !self.installed || !mouse_down() {
+        if !self.installed {
+            return;
+        }
+        // The page loads on the UI thread, so ask what actually happened a
+        // little later instead of trusting the call that posted the work.
+        if !self.checked {
+            self.frames = self.frames.saturating_add(1);
+            if self.frames >= 60 && self.frames % 30 == 0 {
+                match crate::android::state() {
+                    1 => {
+                        gfx::note("webview", "ok asset");
+                        self.checked = true;
+                    }
+                    2 => {
+                        gfx::note("webview", "ok inline");
+                        self.checked = true;
+                    }
+                    _ if self.frames >= 600 => {
+                        gfx::note("webview", "failed");
+                        self.checked = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !mouse_down() {
             return;
         }
         let (mx, my) = mouse_pos();
@@ -163,7 +189,7 @@ impl Overlay {
             if mx >= x0 && mx <= x1 && my >= y0 && my <= y1 {
                 if i == 3 {
                     let ok = crate::android::toggle();
-                    gfx::note("webview_toggle", if ok { "ok" } else { "failed" });
+                    gfx::note("games", if ok { "opened" } else { "failed" });
                     return;
                 }
                 match i {
