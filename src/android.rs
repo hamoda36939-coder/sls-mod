@@ -3,7 +3,7 @@
 //! All UI-thread work happens in `slsmod.SlsOverlay` (shipped as an extra dex).
 //! From here we only find the running Activity and call into it.
 
-use jni::objects::{JObject, JValue};
+use jni::objects::{JClass, JObject, JValue};
 use jni::{JNIEnv, JavaVM};
 use std::ffi::c_void;
 use std::os::raw::{c_char, c_int};
@@ -40,8 +40,7 @@ unsafe fn find_vm() -> *mut c_void {
     VMP
 }
 
-/// Attach the calling thread for good (the render thread is long-lived) and hand
-/// back an env. None when there is no VM or the attach failed.
+/// Attach the calling thread for good (the render thread is long-lived).
 fn attach() -> Option<(JavaVM, JNIEnv<'static>)> {
     unsafe {
         let p = find_vm();
@@ -60,7 +59,7 @@ fn attach() -> Option<(JavaVM, JNIEnv<'static>)> {
     }
 }
 
-/// The Activity the game is running in, as a local reference.
+/// The Activity the game is running in.
 fn current_activity(env: &mut JNIEnv) -> Option<JObject<'static>> {
     let cls = env.find_class("com/unity3d/player/UnityPlayer").ok()?;
     let f = env
@@ -71,6 +70,35 @@ fn current_activity(env: &mut JNIEnv) -> Option<JObject<'static>> {
         return None;
     }
     Some(unsafe { JObject::from_raw(obj.into_raw()) })
+}
+
+/// Resolve slsmod.SlsOverlay through the app's own class loader. A bare
+/// FindClass from a native thread would use the system loader and miss it.
+fn overlay_class<'a>(env: &mut JNIEnv<'a>, activity: &JObject) -> Option<JClass<'a>> {
+    if let Ok(loader) = env.call_method(
+        activity,
+        "getClassLoader",
+        "()Ljava/lang/ClassLoader;",
+        &[],
+    ) {
+        if let Ok(obj) = loader.l() {
+            if let Ok(name) = env.new_string("slsmod.SlsOverlay") {
+                if let Ok(c) = env.call_method(
+                    &obj,
+                    "loadClass",
+                    "(Ljava/lang/String;)Ljava/lang/Class;",
+                    &[JValue::Object(&name)],
+                ) {
+                    if let Ok(co) = c.l() {
+                        if !co.is_null() {
+                            return Some(unsafe { JClass::from_raw(co.into_raw()) });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    env.find_class("slsmod/SlsOverlay").ok()
 }
 
 /// Install the overlay with the given HTML. Returns false on any failure.
@@ -89,10 +117,10 @@ pub fn init(html: &str) -> bool {
             return false;
         }
     };
-    let cls = match env.find_class("slsmod/SlsOverlay") {
-        Ok(c) => c,
-        Err(e) => {
-            log::warn!("sls-mod: SlsOverlay class missing: {}", e);
+    let cls = match overlay_class(&mut env, &activity) {
+        Some(c) => c,
+        None => {
+            log::warn!("sls-mod: SlsOverlay class not found");
             return false;
         }
     };
@@ -124,9 +152,13 @@ pub fn toggle() -> bool {
         Some(x) => x,
         None => return false,
     };
-    let cls = match env.find_class("slsmod/SlsOverlay") {
-        Ok(c) => c,
-        Err(_) => return false,
+    let activity = match current_activity(&mut env) {
+        Some(a) => a,
+        None => return false,
+    };
+    let cls = match overlay_class(&mut env, &activity) {
+        Some(c) => c,
+        None => return false,
     };
     env.call_static_method(cls, "toggle", "()V", &[]).is_ok()
 }
@@ -137,9 +169,13 @@ pub fn ready() -> bool {
         Some(x) => x,
         None => return false,
     };
-    let cls = match env.find_class("slsmod/SlsOverlay") {
-        Ok(c) => c,
-        Err(_) => return false,
+    let activity = match current_activity(&mut env) {
+        Some(a) => a,
+        None => return false,
+    };
+    let cls = match overlay_class(&mut env, &activity) {
+        Some(c) => c,
+        None => return false,
     };
     env.call_static_method(cls, "ready", "()Z", &[])
         .ok()
