@@ -32,11 +32,37 @@ jobs:
           NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
         run: cargo ndk -t arm64-v8a build --release
 
+      - name: JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Compile overlay to classes.dex
+        run: |
+          set -e
+          AJ=$(ls -d "$ANDROID_SDK_ROOT"/platforms/*/android.jar | sort -V | tail -1)
+          D8=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/*/d8 | sort -V | tail -1)
+          echo "android.jar $AJ"
+          echo "d8 $D8"
+          mkdir -p build/java build/dex
+          javac -encoding UTF-8 -cp "$AJ" -d build/java $(find java -name '*.java')
+          "$D8" --lib "$AJ" --min-api 24 --output build/dex $(find build/java -name '*.class')
+          ls -l build/dex/classes.dex
+          sha256sum build/dex/classes.dex
+
       - name: Show artifact
         run: ls -la target/aarch64-linux-android/release/libsls_mod.so && sha256sum target/aarch64-linux-android/release/libsls_mod.so
 
+      - name: Collect
+        run: |
+          mkdir -p dist
+          cp target/aarch64-linux-android/release/libsls_mod.so dist/
+          cp build/dex/classes.dex dist/
+          ls -l dist/
+
       - uses: actions/upload-artifact@v4
         with:
-          name: libsls_mod-arm64
-          path: target/aarch64-linux-android/release/libsls_mod.so
+          name: sls-mod-arm64
+          path: dist/
           if-no-files-found: error
