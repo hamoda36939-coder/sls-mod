@@ -30,7 +30,7 @@ pub struct Overlay {
 static WARNED: AtomicBool = AtomicBool::new(false);
 
 fn find_input_class() -> Option<Class> {
-    Class::find("UnityEngine", "Input").ok()
+    Class::find("UnityEngine.Input").ok()
 }
 
 fn mouse_down() -> bool {
@@ -53,7 +53,7 @@ fn mouse_pos() -> (f32, f32) {
 }
 
 fn screen_size() -> (f32, f32) {
-    let c = match Class::find("UnityEngine", "Screen") {
+    let c = match Class::find("UnityEngine.Screen") {
         Ok(c) => c,
         Err(_) => return (1920.0, 1080.0),
     };
@@ -65,14 +65,14 @@ fn screen_size() -> (f32, f32) {
 /// Clone the game's own Text object into `parent`, anchored top-right at
 /// (-x, -y) with the given size, showing `text`.
 fn spawn_text(template: &Object, parent: &Object, x: f32, y: f32, w: f32, h: f32, text: &str) -> Option<Object> {
-    let obj_cls = Class::find("UnityEngine", "Object").ok()?;
+    let obj_cls = Class::find("UnityEngine.Object").ok()?;
     let clone = obj_cls
         .invoke_static::<Object>("Instantiate", (template,))
         .ok()?;
     let tr = clone.get::<Object>("transform").ok()?;
     tr.invoke_void("SetParent", (parent, false)).ok()?;
 
-    let rt_cls = Class::find("UnityEngine", "RectTransform").ok()?;
+    let rt_cls = Class::find("UnityEngine.RectTransform").ok()?;
     let rt = clone.invoke::<Object>("GetComponent", (rt_cls.type_object().ok()?,)).ok()?;
     let a = Vector2::new(1.0, 1.0);
     rt.set("anchorMin", a).ok()?;
@@ -104,7 +104,7 @@ fn refresh(cfg: &mut gfx::Config, rows: &[Option<Object>; 3]) {
 
 impl Overlay {
     pub fn install() -> Option<Overlay> {
-        let text_cls = Class::find("UnityEngine.UI", "Text").ok()?;
+        let text_cls = Class::find("UnityEngine.UI.Text").ok()?;
         let template = text_cls.find_object(false).ok()??;
         let parent = template
             .get::<Object>("transform")
