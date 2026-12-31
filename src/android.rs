@@ -40,22 +40,33 @@ unsafe fn find_vm() -> *mut c_void {
     VMP
 }
 
+/// One leaked JavaVM handle, so the attached env can live for the whole run.
+static mut VMREF: *const JavaVM = std::ptr::null();
+
+unsafe fn vm_ref() -> Option<&'static JavaVM> {
+    if !VMREF.is_null() {
+        return Some(&*VMREF);
+    }
+    let p = find_vm();
+    if p.is_null() {
+        return None;
+    }
+    let vm = JavaVM::from_raw(p as *mut jni::sys::JavaVM).ok()?;
+    let leaked: &'static JavaVM = Box::leak(Box::new(vm));
+    VMREF = leaked as *const JavaVM;
+    Some(leaked)
+}
+
 /// Attach the calling thread for good (the render thread is long-lived).
-fn attach() -> Option<(JavaVM, JNIEnv<'static>)> {
+fn attach() -> Option<JNIEnv<'static>> {
     unsafe {
-        let p = find_vm();
-        if p.is_null() {
-            return None;
-        }
-        let vm = JavaVM::from_raw(p as *mut jni::sys::JavaVM).ok()?;
-        let env = match vm.attach_current_thread_permanently() {
-            Ok(e) => e,
+        match vm_ref()?.attach_current_thread_permanently() {
+            Ok(e) => Some(e),
             Err(e) => {
                 log::warn!("sls-mod: jni attach failed: {}", e);
-                return None;
+                None
             }
-        };
-        Some((vm, env))
+        }
     }
 }
 
@@ -103,7 +114,7 @@ fn overlay_class<'a>(env: &mut JNIEnv<'a>, activity: &JObject) -> Option<JClass<
 
 /// Install the overlay with the given HTML. Returns false on any failure.
 pub fn init(html: &str) -> bool {
-    let (_vm, mut env) = match attach() {
+    let mut env = match attach() {
         Some(x) => x,
         None => {
             log::warn!("sls-mod: no JavaVM, webview off");
@@ -148,7 +159,7 @@ pub fn init(html: &str) -> bool {
 
 /// Show/hide the overlay.
 pub fn toggle() -> bool {
-    let (_vm, mut env) = match attach() {
+    let mut env = match attach() {
         Some(x) => x,
         None => return false,
     };
@@ -165,7 +176,7 @@ pub fn toggle() -> bool {
 
 /// True when the Java side says the view exists.
 pub fn ready() -> bool {
-    let (_vm, mut env) = match attach() {
+    let mut env = match attach() {
         Some(x) => x,
         None => return false,
     };
