@@ -8,6 +8,7 @@
 //!   /sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod.cfg
 //!
 //!   enabled=1      master switch: 0 = pass does nothing at all
+//!   status=1       write slsmod_status.txt next to this file on the first frame
 //!   grade=1        colour grading on/off
 //!   vignette=0     vignette on/off
 //!   bloom=0        bloom on/off (reserved, not wired yet)
@@ -18,6 +19,35 @@
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_uint};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+pub const STATUS_PATH: &str =
+    "/sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod_status.txt";
+
+// Small append-only status buffer, written from the GL thread.
+static mut STATUS: String = String::new();
+
+pub fn note(k: &str, v: &str) {
+    unsafe {
+        let s = &mut *std::ptr::addr_of_mut!(STATUS);
+        if s.len() < 4000 {
+            s.push_str(k);
+            s.push('=');
+            s.push_str(v);
+            s.push('\n');
+        }
+    }
+}
+
+pub fn flush_status() {
+    unsafe {
+        let s = &*std::ptr::addr_of!(STATUS);
+        let mut body = String::from("sls-mod status\n");
+        body.push_str(s);
+        if let Err(e) = std::fs::write(STATUS_PATH, body) {
+            log::warn!("sls-mod: could not write status file: {}", e);
+        }
+    }
+}
 
 pub const CFG_PATH: &str =
     "/sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod.cfg";
@@ -406,6 +436,7 @@ unsafe fn run_pass(gl: &Gl, cfg: &Config) {
             Some(p) => p,
             None => {
                 DISABLED.store(true, Ordering::SeqCst);
+                note("error", "composite shader failed");
                 return;
             }
         };
@@ -425,6 +456,7 @@ unsafe fn run_pass(gl: &Gl, cfg: &Config) {
     }
     if !ensure_targets(gl, w, h) {
         DISABLED.store(true, Ordering::SeqCst);
+        note("error", "framebuffer incomplete");
         return;
     }
 
@@ -530,11 +562,11 @@ unsafe fn bloom_ready(gl: &Gl, w: i32, h: i32) -> bool {
     if BLOOM.pre == 0 {
         BLOOM.pre = match build_program_src(gl, VS, PREFILTER_FS) {
             Some(p) => p,
-            None => { BLOOM.failed = true; log::warn!("sls-mod: bloom prefilter failed"); return false; }
+            None => { BLOOM.failed = true; note("error", "bloom prefilter shader failed"); log::warn!("sls-mod: bloom prefilter failed"); return false; }
         };
         BLOOM.blur = match build_program_src(gl, VS, BLUR_FS) {
             Some(p) => p,
-            None => { BLOOM.failed = true; log::warn!("sls-mod: bloom blur failed"); return false; }
+            None => { BLOOM.failed = true; note("error", "bloom blur shader failed"); log::warn!("sls-mod: bloom blur failed"); return false; }
         };
         BLOOM.u_pre_tex = uniform(gl, BLOOM.pre, "uTex");
         BLOOM.u_pre_thr = uniform(gl, BLOOM.pre, "uThreshold");
@@ -610,6 +642,12 @@ unsafe extern "C" fn swap_hook(dpy: *mut c_void, surf: *mut c_void) -> u32 {
         if let Some(gl) = GL.as_ref() {
             let cfg = load_config();
             let n = FRAME.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                note("enabled", if cfg.enabled { "1" } else { "0" });
+                note("grade", if cfg.grade { "on" } else { "off" });
+                note("bloom", if cfg.bloom { "on" } else { "off" });
+                note("vignette", if cfg.vignette { "on" } else { "off" });
+            }
             if n < 3 {
                 log::info!(
                     "sls-mod: post pass frame {} grade={} vignette={} sat={}",
@@ -617,6 +655,10 @@ unsafe extern "C" fn swap_hook(dpy: *mut c_void, surf: *mut c_void) -> u32 {
                 );
             }
             run_pass(gl, &cfg);
+            if n == 0 {
+                note("pass", if DISABLED.load(Ordering::Relaxed) { "failed" } else { "ok" });
+                flush_status();
+            }
         }
     }
     match ORIG_SWAP {
@@ -632,15 +674,22 @@ pub fn install() -> bool {
         return true;
     }
     unsafe {
+        note("version", env!("CARGO_PKG_VERSION"));
         let gl = match Gl::load() {
-            Some(g) => g,
+            Some(g) => { note("gles", "ok"); g }
             None => {
+                note("gles", "missing");
+                note("pass", "off");
+                flush_status();
                 log::warn!("sls-mod: libGLESv2 not available, post pass off");
                 return false;
             }
         };
         let sym = dlsym(std::ptr::null_mut(), b"eglSwapBuffers\0".as_ptr() as *const c_char);
         if sym.is_null() {
+            note("swap_hook", "symbol_missing");
+            note("pass", "off");
+            flush_status();
             log::warn!("sls-mod: eglSwapBuffers not found, post pass off");
             return false;
         }
@@ -652,10 +701,15 @@ pub fn install() -> bool {
                 std::mem::forget(_guard);
             }
             Err(e) => {
+                note("swap_hook", "failed");
+                note("error", &format!("{}", e));
+                note("pass", "off");
+                flush_status();
                 log::warn!("sls-mod: swap hook failed: {}", e);
                 return false;
             }
         }
+        note("swap_hook", "ok");
         INSTALLED.store(true, Ordering::SeqCst);
         log::info!("sls-mod: post pass installed on eglSwapBuffers");
         true
