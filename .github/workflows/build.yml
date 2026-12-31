@@ -1,0 +1,42 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  android-arm64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+          NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: cargo ndk -t arm64-v8a build --release
+
+      - name: Show artifact
+        run: ls -la target/aarch64-linux-android/release/libsls_mod.so && sha256sum target/aarch64-linux-android/release/libsls_mod.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libsls_mod-arm64
+          path: target/aarch64-linux-android/release/libsls_mod.so
+          if-no-files-found: error
