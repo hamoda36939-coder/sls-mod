@@ -166,6 +166,26 @@ pub fn toggle() -> bool {
     env.call_static_method(cls, "toggle", "()V", &[]).is_ok()
 }
 
+/// true once the page has received a touch.
+pub fn touch() -> bool {
+    let mut env = match attach() {
+        Some(e) => e,
+        None => return false,
+    };
+    let activity = match current_activity(&mut env) {
+        Some(a) => a,
+        None => return false,
+    };
+    let cls = match overlay_class(&mut env, &activity) {
+        Some(c) => c,
+        None => return false,
+    };
+    env.call_static_method(cls, "touched", "()Z", &[])
+        .ok()
+        .and_then(|v| v.z().ok())
+        .unwrap_or(false)
+}
+
 /// 1 = asset page loaded, 2 = inline page loaded, 0 = no view or it failed.
 pub fn state() -> i32 {
     let mut env = match attach() {

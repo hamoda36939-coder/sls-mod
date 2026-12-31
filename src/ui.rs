@@ -26,7 +26,9 @@ pub struct Overlay {
     gear: Option<Object>,
     rows: [Option<Object>; 4],
     frames: u32,
-    checked: bool,
+    last_state: i32,
+    touch_noted: bool,
+    failed_noted: bool,
 }
 
 static WARNED: AtomicBool = AtomicBool::new(false);
@@ -125,7 +127,7 @@ impl Overlay {
         }
         let ok = crate::android::init();
         log::info!("sls-mod: overlay installed (webview init={})", ok);
-        Some(Overlay { installed: true, open: false, gear: Some(gear), rows, frames: 0, checked: false })
+        Some(Overlay { installed: true, open: false, gear: Some(gear), rows, frames: 0, last_state: -1, touch_noted: false, failed_noted: false })
     }
 
     /// Called once per frame from the swap hook.
@@ -133,26 +135,28 @@ impl Overlay {
         if !self.installed {
             return;
         }
-        // The page loads on the UI thread, so ask what actually happened a
-        // little later instead of trusting the call that posted the work.
-        if !self.checked {
-            self.frames = self.frames.saturating_add(1);
-            if self.frames >= 60 && self.frames % 30 == 0 {
-                match crate::android::state() {
-                    1 => {
-                        gfx::note("webview", "ok asset");
-                        self.checked = true;
-                    }
-                    2 => {
-                        gfx::note("webview", "ok inline");
-                        self.checked = true;
-                    }
-                    _ if self.frames >= 600 => {
-                        gfx::note("webview", "failed");
-                        self.checked = true;
-                    }
-                    _ => {}
-                }
+        // The page is created hidden and loaded when it is first opened, so
+        // report the state whenever it changes instead of guessing once.
+        self.frames = self.frames.saturating_add(1);
+        if self.frames % 30 == 0 {
+            let st = crate::android::state();
+            if st != self.last_state {
+                self.last_state = st;
+                let label = match st {
+                    1 => "ok asset",
+                    2 => "ok inline",
+                    3 => "ready",
+                    _ => "failed",
+                };
+                gfx::note("webview", label);
+            }
+            if !self.touch_noted && crate::android::touch() {
+                self.touch_noted = true;
+                gfx::note("webview_touch", "ok");
+            }
+            if !self.failed_noted && self.frames >= 900 && st == 0 {
+                self.failed_noted = true;
+                gfx::note("webview", "failed");
             }
         }
         if !mouse_down() {
