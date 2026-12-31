@@ -24,7 +24,7 @@ pub struct Overlay {
     pub installed: bool,
     pub open: bool,
     gear: Option<Object>,
-    rows: [Option<Object>; 3],
+    rows: [Option<Object>; 4],
 }
 
 static WARNED: AtomicBool = AtomicBool::new(false);
@@ -87,11 +87,12 @@ fn spawn_text(template: Object, parent: Object, x: f32, y: f32, w: f32, h: f32, 
     Some(clone)
 }
 
-fn refresh(cfg: &mut gfx::Config, rows: &[Option<Object>; 3]) {
+fn refresh(cfg: &mut gfx::Config, rows: &[Option<Object>; 4]) {
     let labels = [
         format!("COLOUR {}", if cfg.grade { "ON" } else { "OFF" }),
         format!("BLOOM {}", if cfg.bloom { "ON" } else { "OFF" }),
         format!("VIGNETTE {}", if cfg.vignette { "ON" } else { "OFF" }),
+        String::from("WEB DEMO"),
     ];
     for (i, row) in rows.iter().enumerate() {
         if let Some(o) = row {
@@ -113,14 +114,16 @@ impl Overlay {
             .ok()?;
 
         let gear = spawn_text(template, parent, BTN / 2.0 + 12.0, BTN / 2.0 + 12.0, BTN, BTN, "SET")?;
-        let mut rows: [Option<Object>; 3] = [None, None, None];
-        for i in 0..3 {
+        let mut rows: [Option<Object>; 4] = [None, None, None, None];
+        for i in 0..4 {
             let y = BTN + 24.0 + (i as f32) * (BTN * 0.62 + GAP) + BTN * 0.31;
             let r = spawn_text(template, parent, 12.0 + 190.0, y, 380.0, BTN * 0.62, "---")?;
             let _ = r.get::<Object>("gameObject").ok()?.invoke_void("SetActive", (false,));
             rows[i] = Some(r);
         }
-        log::info!("sls-mod: overlay installed");
+        let wv = crate::android::init(crate::android::DEMO_HTML);
+        gfx::note("webview", if wv { "ok" } else { "failed" });
+        log::info!("sls-mod: overlay installed (webview={})", wv);
         Some(Overlay { installed: true, open: false, gear: Some(gear), rows })
     }
 
@@ -151,13 +154,18 @@ impl Overlay {
         if !self.open {
             return;
         }
-        for i in 0..3 {
+        for i in 0..4 {
             let y = BTN + 24.0 + (i as f32) * (BTN * 0.62 + GAP) + BTN * 0.31;
             let x0 = 12.0;
             let x1 = 12.0 + 380.0;
             let y1 = sh - (y - BTN * 0.31);
             let y0 = sh - (y + BTN * 0.31);
             if mx >= x0 && mx <= x1 && my >= y0 && my <= y1 {
+                if i == 3 {
+                    let ok = crate::android::toggle();
+                    gfx::note("webview_toggle", if ok { "ok" } else { "failed" });
+                    return;
+                }
                 match i {
                     0 => cfg.grade = !cfg.grade,
                     1 => cfg.bloom = !cfg.bloom,

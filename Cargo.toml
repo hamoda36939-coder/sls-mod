@@ -12,6 +12,7 @@ crate-type = ["cdylib"]
 cleat = { version = "0.3.1", features = ["unity-2022-3"] }
 log = "0.4"
 android_logger = "0.14"
+jni = "0.21"
 
 [profile.release]
 opt-level = "z"

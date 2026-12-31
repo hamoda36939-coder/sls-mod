@@ -9,6 +9,7 @@
 
 mod gfx;
 mod ui;
+mod android;
 
 use cleat::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};

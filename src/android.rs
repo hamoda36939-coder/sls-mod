@@ -1,0 +1,167 @@
+//! The Java bridge: WebView overlay.
+//!
+//! All UI-thread work happens in `slsmod.SlsOverlay` (shipped as an extra dex).
+//! From here we only find the running Activity and call into it.
+
+use jni::objects::{JObject, JValue};
+use jni::{JNIEnv, JavaVM};
+use std::ffi::{c_void, CStr};
+use std::os::raw::{c_char, c_int};
+
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type GetVms = unsafe extern "C" fn(*mut *mut c_void, c_int, *mut c_int) -> c_int;
+
+static mut VM: Option<JavaVM> = None;
+
+unsafe fn vm_ptr() -> Option<*mut c_void> {
+    let sym = dlsym(
+        std::ptr::null_mut(),
+        b"JNI_GetCreatedJavaVMs\0".as_ptr() as *const c_char,
+    );
+    if sym.is_null() {
+        return None;
+    }
+    let f: GetVms = std::mem::transmute(sym);
+    let mut vms: [*mut c_void; 1] = [std::ptr::null_mut()];
+    let mut n: c_int = 0;
+    let rc = f(vms.as_mut_ptr(), 1, &mut n);
+    if rc != 0 || n < 1 || vms[0].is_null() {
+        return None;
+    }
+    Some(vms[0])
+}
+
+fn java_vm() -> Option<JavaVM> {
+    unsafe {
+        if let Some(v) = (*std::ptr::addr_of!(VM)).as_ref() {
+            return Some(v.clone());
+        }
+        let p = vm_ptr()?;
+        let vm = JavaVM::from_raw(p as *mut jni::sys::JavaVM).ok()?;
+        VM = Some(vm.clone());
+        Some(vm)
+    }
+}
+
+/// The Activity the game is running in, as a local reference.
+fn current_activity(env: &mut JNIEnv) -> Option<JObject<'static>> {
+    let cls = env.find_class("com/unity3d/player/UnityPlayer").ok()?;
+    let f = env
+        .get_static_field(&cls, "currentActivity", "Landroid/app/Activity;")
+        .ok()?;
+    let obj = f.l().ok()?;
+    if obj.is_null() {
+        return None;
+    }
+    Some(unsafe { JObject::from_raw(obj.into_raw()) })
+}
+
+/// Install the overlay with the given HTML. Returns false on any failure.
+pub fn init(html: &str) -> bool {
+    let vm = match java_vm() {
+        Some(v) => v,
+        None => {
+            log::warn!("sls-mod: no JavaVM, webview off");
+            return false;
+        }
+    };
+    let mut env = match vm.attach_current_thread() {
+        Ok(e) => e,
+        Err(e) => {
+            log::warn!("sls-mod: attach failed: {}", e);
+            return false;
+        }
+    };
+    let activity = match current_activity(&mut env) {
+        Some(a) => a,
+        None => {
+            log::warn!("sls-mod: currentActivity not found");
+            return false;
+        }
+    };
+    let cls = match env.find_class("slsmod/SlsOverlay") {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!("sls-mod: SlsOverlay class missing: {}", e);
+            return false;
+        }
+    };
+    let js = match env.new_string(html) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let r = env.call_static_method(
+        cls,
+        "init",
+        "(Landroid/app/Activity;Ljava/lang/String;)V",
+        &[JValue::Object(&activity), JValue::Object(&js)],
+    );
+    match r {
+        Ok(_) => {
+            log::info!("sls-mod: webview init called");
+            true
+        }
+        Err(e) => {
+            log::warn!("sls-mod: webview init failed: {}", e);
+            false
+        }
+    }
+}
+
+/// Show/hide the overlay.
+pub fn toggle() -> bool {
+    let vm = match java_vm() {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut env = match vm.attach_current_thread() {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    let cls = match env.find_class("slsmod/SlsOverlay") {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    env.call_static_method(cls, "toggle", "()V", &[]).is_ok()
+}
+
+/// True when the Java side says the view exists.
+pub fn ready() -> bool {
+    let vm = match java_vm() {
+        Some(v) => v,
+        None => return false,
+    };
+    let mut env = match vm.attach_current_thread() {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    let cls = match env.find_class("slsmod/SlsOverlay") {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    env.call_static_method(cls, "ready", "()Z", &[])
+        .ok()
+        .and_then(|v| v.z().ok())
+        .unwrap_or(false)
+}
+
+/// Demo page: one button and a counter, to prove the mechanism on device.
+pub const DEMO_HTML: &str = r#"<!doctype html>
+<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font-family:sans-serif;background:#12161d;color:#e8eef7;display:flex;
+flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0}
+h1{font-size:22px;margin:0 0 18px}
+#n{font-size:64px;font-weight:700;color:#4fd1c5;margin:10px 0 22px}
+button{font-size:22px;padding:16px 34px;border-radius:12px;border:0;
+background:#4fd1c5;color:#08131a;font-weight:700}
+</style></head>
+<body>
+<h1>sls-mod webview</h1>
+<div id="n">0</div>
+<button onclick="document.getElementById('n').textContent=++c">TAP</button>
+<script>var c=0;</script>
+</body></html>"#;
