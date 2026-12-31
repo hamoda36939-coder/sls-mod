@@ -87,6 +87,9 @@ public final class SlsOverlay {
             try { s.setAllowUniversalAccessFromFileURLs(true); } catch (Throwable t) { }
             // 100% offline: nothing on the page can reach the network.
             try { s.setBlockNetworkLoads(true); } catch (Throwable t) { }
+            // The page plays its own sounds; without this a load-time track
+            // stays blocked until the first tap.
+            try { s.setMediaPlaybackRequiresUserGesture(false); } catch (Throwable t) { }
             s.setCacheMode(WebSettings.LOAD_NO_CACHE);
             try { s.setBuiltInZoomControls(false); } catch (Throwable t) { }
             try { s.setSupportZoom(false); } catch (Throwable t) { }
