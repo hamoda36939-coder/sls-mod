@@ -1,20 +1,18 @@
-//! sls-mod - first proof that the pipeline works.
+//! sls-mod - graphics post-processing for Streamer Life Simulator.
 //!
-//! What it does: hooks `UnityEngine.UI.Text.set_text`. The first time the game
-//! draws any text after the mod is live, it swaps that string for "MOD OK" and
-//! logs the original. Every step goes to logcat under the tag `sls-mod`.
+//! Loaded from libil2cpp.so's .init_array; runs inside the game process.
+//! Nothing here touches game files.
 //!
-//! If a screenshot shows "MOD OK" anywhere on screen, the whole chain is proven:
-//! library loaded inside the game process -> il2cpp resolved -> managed hook
-//! installed -> managed field written.
-//!
-//! Nothing here touches game files. It is loaded from outside.
+//! Build 1 (this one): colour grading via a full-screen pass injected at
+//! eglSwapBuffers. Toggle and tune it in
+//!   /sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod.cfg
+
+mod gfx;
 
 use cleat::prelude::*;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static FIRED: AtomicBool = AtomicBool::new(false);
-static CALLS: AtomicU32 = AtomicU32::new(0);
 
 #[cleat::main]
 fn start() -> Result<()> {
@@ -23,20 +21,20 @@ fn start() -> Result<()> {
             .with_max_level(log::LevelFilter::Info)
             .with_tag("sls-mod"),
     );
-    log::info!("sls-mod: runtime up, installing hook on UnityEngine.UI.Text.set_text");
+    log::info!("sls-mod: runtime up");
+    let installed = gfx::install();
+    log::info!("sls-mod: post pass installed = {}", installed);
     Ok(())
 }
 
+/// Load-path proof: the first UI text the game draws becomes "MOD OK".
+/// Harmless if the pass is off; it only fires once.
 #[cleat::hook("UnityEngine.UI", "UnityEngine.UI.Text", "set_text")]
 fn set_text(this: &Object, text: Il2CppString) -> Result<()> {
-    let n = CALLS.fetch_add(1, Ordering::Relaxed);
-    if n < 3 {
-        log::info!("sls-mod: set_text call #{} = {:?}", n, text.to_string_lossy());
-    }
     if !FIRED.swap(true, Ordering::SeqCst) {
-        log::info!("sls-mod: replacing first text {:?} -> \"MOD OK\"", text.to_string_lossy());
-        let replacement = Il2CppString::try_new("MOD OK")?;
-        return set_text::original(this, replacement);
+        log::info!("sls-mod: load proof fired, first text was {:?}", text.to_string_lossy());
+        let r = Il2CppString::try_new("MOD OK")?;
+        return set_text::original(this, r);
     }
     set_text::original(this, text)
 }

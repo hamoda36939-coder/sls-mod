@@ -1,0 +1,426 @@
+//! Post-processing pass injected at eglSwapBuffers.
+//!
+//! Everything here is defensive: if any step fails (dlsym, shader compile,
+//! FBO setup, GL error) the pass disables itself and the game keeps running
+//! with its original frame untouched.
+//!
+//! Toggles live in a plain text file the user can edit:
+//!   /sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod.cfg
+//!
+//!   grade=1        colour grading on/off
+//!   vignette=0     vignette on/off
+//!   bloom=0        bloom on/off (reserved, not wired yet)
+//!   saturation=1.06
+//!   lift=0.0  gamma=1.0  gain=1.0
+//!   vignette_strength=0.55
+
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::{c_char, c_uint};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+pub const CFG_PATH: &str =
+    "/sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod.cfg";
+
+// ---------------------------------------------------------------- config
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub grade: bool,
+    pub vignette: bool,
+    pub bloom: bool,
+    pub saturation: f32,
+    pub lift: f32,
+    pub gamma: f32,
+    pub gain: f32,
+    pub vignette_strength: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            grade: true,
+            vignette: false,
+            bloom: false,
+            saturation: 1.06,
+            lift: 0.0,
+            gamma: 1.0,
+            gain: 1.0,
+            vignette_strength: 0.55,
+        }
+    }
+}
+
+fn flag(v: &str) -> bool {
+    matches!(v.trim(), "1" | "true" | "on" | "yes")
+}
+
+fn num(v: &str, d: f32) -> f32 {
+    v.trim().parse::<f32>().unwrap_or(d)
+}
+
+pub fn load_config() -> Config {
+    let mut c = Config::default();
+    let text = match std::fs::read_to_string(CFG_PATH) {
+        Ok(t) => t,
+        Err(_) => return c,
+    };
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = match line.split_once('=') {
+            Some(kv) => kv,
+            None => continue,
+        };
+        match k.trim() {
+            "grade" => c.grade = flag(v),
+            "vignette" => c.vignette = flag(v),
+            "bloom" => c.bloom = flag(v),
+            "saturation" => c.saturation = num(v, c.saturation),
+            "lift" => c.lift = num(v, c.lift),
+            "gamma" => c.gamma = num(v, c.gamma).max(0.2),
+            "gain" => c.gain = num(v, c.gain),
+            "vignette_strength" => c.vignette_strength = num(v, c.vignette_strength),
+            _ => {}
+        }
+    }
+    c
+}
+
+// ---------------------------------------------------------------- GL bindings
+
+macro_rules! gl_fns {
+    ($( $name:ident : $ty:ty ),* $(,)?) => {
+        #[allow(non_snake_case)]
+        pub struct Gl { $( pub $name: $ty, )* }
+        impl Gl {
+            unsafe fn load() -> Option<Gl> {
+                let lib = dlopen(b"libGLESv2.so\0".as_ptr() as *const c_char, 2);
+                if lib.is_null() { return None; }
+                Some(Gl { $(
+                    $name: {
+                        let p = dlsym(lib, concat!(stringify!($name), "\0").as_ptr() as *const c_char);
+                        if p.is_null() { return None; }
+                        std::mem::transmute::<*mut c_void, $ty>(p)
+                    },
+                )* })
+            }
+        }
+    };
+}
+
+gl_fns! {
+    glGenTextures: unsafe extern "C" fn(i32, *mut u32),
+    glBindTexture: unsafe extern "C" fn(u32, u32),
+    glTexImage2D: unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+    glTexParameteri: unsafe extern "C" fn(u32, u32, i32),
+    glCopyTexImage2D: unsafe extern "C" fn(u32, i32, u32, i32, i32, i32, i32, i32),
+    glGenFramebuffers: unsafe extern "C" fn(i32, *mut u32),
+    glBindFramebuffer: unsafe extern "C" fn(u32, u32),
+    glFramebufferTexture2D: unsafe extern "C" fn(u32, u32, u32, u32, i32),
+    glCheckFramebufferStatus: unsafe extern "C" fn(u32) -> u32,
+    glCreateShader: unsafe extern "C" fn(u32) -> u32,
+    glShaderSource: unsafe extern "C" fn(u32, i32, *const *const c_char, *const i32),
+    glCompileShader: unsafe extern "C" fn(u32),
+    glGetShaderiv: unsafe extern "C" fn(u32, u32, *mut i32),
+    glCreateProgram: unsafe extern "C" fn() -> u32,
+    glAttachShader: unsafe extern "C" fn(u32, u32),
+    glLinkProgram: unsafe extern "C" fn(u32),
+    glGetProgramiv: unsafe extern "C" fn(u32, u32, *mut i32),
+    glUseProgram: unsafe extern "C" fn(u32),
+    glGetUniformLocation: unsafe extern "C" fn(u32, *const c_char) -> i32,
+    glUniform1f: unsafe extern "C" fn(i32, f32),
+    glUniform2f: unsafe extern "C" fn(i32, f32, f32),
+    glUniform1i: unsafe extern "C" fn(i32, i32),
+    glGenVertexArrays: unsafe extern "C" fn(i32, *mut u32),
+    glBindVertexArray: unsafe extern "C" fn(u32),
+    glDrawArrays: unsafe extern "C" fn(u32, i32, i32),
+    glViewport: unsafe extern "C" fn(i32, i32, i32, i32),
+    glGetIntegerv: unsafe extern "C" fn(u32, *mut i32),
+    glDisable: unsafe extern "C" fn(u32),
+    glGetError: unsafe extern "C" fn() -> u32,
+    glActiveTexture: unsafe extern "C" fn(u32),
+}
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+const GL_TEXTURE_2D: u32 = 0x0DE1;
+const GL_TEXTURE0: u32 = 0x84C0;
+const GL_RGBA: u32 = 0x1908;
+const GL_UNSIGNED_BYTE: u32 = 0x1401;
+const GL_LINEAR: u32 = 0x2601;
+const GL_CLAMP_TO_EDGE: u32 = 0x812F;
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+const GL_FRAMEBUFFER: u32 = 0x8D40;
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
+const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
+const GL_VERTEX_SHADER: u32 = 0x8B31;
+const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+const GL_COMPILE_STATUS: u32 = 0x8B81;
+const GL_LINK_STATUS: u32 = 0x8B82;
+const GL_TRIANGLE_STRIP: u32 = 0x0005;
+const GL_VIEWPORT: u32 = 0x0BA2;
+const GL_BLEND: u32 = 0x0BE2;
+const GL_SCISSOR_TEST: u32 = 0x0C11;
+const GL_DEPTH_TEST: u32 = 0x0B71;
+const GL_CULL_FACE: u32 = 0x0B44;
+
+const VS: &str = r#"#version 300 es
+out vec2 vUV;
+void main() {
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    vUV = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+const FS: &str = r#"#version 300 es
+precision mediump float;
+in vec2 vUV;
+uniform sampler2D uTex;
+uniform float uSat;
+uniform float uLift;
+uniform float uGamma;
+uniform float uGain;
+uniform float uVignette;
+uniform float uVigStrength;
+uniform float uGrade;
+out vec4 fragColor;
+
+vec3 filmic(vec3 x) {
+    return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+}
+
+void main() {
+    vec3 c = texture(uTex, vUV).rgb;
+    if (uGrade > 0.5) {
+        c = c * uGain + uLift * (1.0 - c);
+        c = pow(max(c, vec3(0.0)), vec3(1.0 / max(uGamma, 0.2)));
+        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = mix(vec3(l), c, uSat);
+        c = filmic(c);
+    }
+    if (uVignette > 0.5) {
+        vec2 d = vUV - 0.5;
+        float v = smoothstep(0.95, 0.25, length(d) * 1.35);
+        c *= mix(1.0, v, uVigStrength);
+    }
+    fragColor = vec4(c, 1.0);
+}
+"#;
+
+// ---------------------------------------------------------------- state
+
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+static DISABLED: AtomicBool = AtomicBool::new(false);
+static FRAME: AtomicU32 = AtomicU32::new(0);
+static mut GL: Option<Gl> = None;
+static mut PROG: u32 = 0;
+static mut TEX: u32 = 0;
+static mut FBO: u32 = 0;
+static mut VAO: u32 = 0;
+static mut TEX_W: i32 = 0;
+static mut TEX_H: i32 = 0;
+static mut U: [i32; 8] = [0; 8];
+
+type SwapFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+static mut ORIG_SWAP: Option<SwapFn> = None;
+
+unsafe fn compile(gl: &Gl, kind: u32, src: &str) -> Option<u32> {
+    let sh = (gl.glCreateShader)(kind);
+    if sh == 0 {
+        return None;
+    }
+    let cs = CString::new(src).ok()?;
+    let p = cs.as_ptr();
+    let len = src.len() as i32;
+    (gl.glShaderSource)(sh, 1, &p, &len);
+    (gl.glCompileShader)(sh);
+    let mut ok: i32 = 0;
+    (gl.glGetShaderiv)(sh, GL_COMPILE_STATUS, &mut ok);
+    if ok == 0 {
+        log::warn!("sls-mod: shader compile failed (kind {})", kind);
+        return None;
+    }
+    Some(sh)
+}
+
+unsafe fn build_program(gl: &Gl) -> Option<u32> {
+    let vs = compile(gl, GL_VERTEX_SHADER, VS)?;
+    let fs = compile(gl, GL_FRAGMENT_SHADER, FS)?;
+    let p = (gl.glCreateProgram)();
+    if p == 0 {
+        return None;
+    }
+    (gl.glAttachShader)(p, vs);
+    (gl.glAttachShader)(p, fs);
+    (gl.glLinkProgram)(p);
+    let mut ok: i32 = 0;
+    (gl.glGetProgramiv)(p, GL_LINK_STATUS, &mut ok);
+    if ok == 0 {
+        log::warn!("sls-mod: program link failed");
+        return None;
+    }
+    Some(p)
+}
+
+unsafe fn uniform(gl: &Gl, prog: u32, name: &str) -> i32 {
+    match CString::new(name) {
+        Ok(c) => (gl.glGetUniformLocation)(prog, c.as_ptr()),
+        Err(_) => -1,
+    }
+}
+
+unsafe fn ensure_targets(gl: &Gl, w: i32, h: i32) -> bool {
+    if TEX != 0 && FBO != 0 && TEX_W == w && TEX_H == h {
+        return true;
+    }
+    if TEX == 0 {
+        (gl.glGenTextures)(1, &mut TEX);
+        (gl.glGenFramebuffers)(1, &mut FBO);
+    }
+    if TEX == 0 || FBO == 0 {
+        return false;
+    }
+    (gl.glBindTexture)(GL_TEXTURE_2D, TEX);
+    (gl.glTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA as i32, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+    (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR as i32);
+    (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR as i32);
+    (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE as i32);
+    (gl.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE as i32);
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, FBO);
+    (gl.glFramebufferTexture2D)(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, TEX, 0);
+    let st = (gl.glCheckFramebufferStatus)(GL_FRAMEBUFFER);
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, 0);
+    TEX_W = w;
+    TEX_H = h;
+    st == GL_FRAMEBUFFER_COMPLETE
+}
+
+/// The pass itself. Runs before the real swap.
+unsafe fn run_pass(gl: &Gl, cfg: &Config) {
+    if !cfg.grade && !cfg.vignette {
+        return;
+    }
+    let mut vp = [0i32; 4];
+    (gl.glGetIntegerv)(GL_VIEWPORT, vp.as_mut_ptr());
+    let (w, h) = (vp[2], vp[3]);
+    if w < 32 || h < 32 {
+        return;
+    }
+    if PROG == 0 {
+        PROG = match build_program(gl) {
+            Some(p) => p,
+            None => {
+                DISABLED.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        U[0] = uniform(gl, PROG, "uTex");
+        U[1] = uniform(gl, PROG, "uSat");
+        U[2] = uniform(gl, PROG, "uLift");
+        U[3] = uniform(gl, PROG, "uGamma");
+        U[4] = uniform(gl, PROG, "uGain");
+        U[5] = uniform(gl, PROG, "uVignette");
+        U[6] = uniform(gl, PROG, "uVigStrength");
+        U[7] = uniform(gl, PROG, "uGrade");
+        if VAO == 0 {
+            (gl.glGenVertexArrays)(1, &mut VAO);
+        }
+    }
+    if !ensure_targets(gl, w, h) {
+        DISABLED.store(true, Ordering::SeqCst);
+        return;
+    }
+
+    // 1. copy the finished frame out of the default framebuffer
+    (gl.glBindTexture)(GL_TEXTURE_2D, TEX);
+    (gl.glCopyTexImage2D)(GL_TEXTURE_2D, 0, GL_RGBA, 0, 0, w, h, 0);
+
+    // 2. draw it back with the grade applied
+    (gl.glDisable)(GL_BLEND);
+    (gl.glDisable)(GL_SCISSOR_TEST);
+    (gl.glDisable)(GL_DEPTH_TEST);
+    (gl.glDisable)(GL_CULL_FACE);
+    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, 0);
+    (gl.glViewport)(0, 0, w, h);
+    (gl.glUseProgram)(PROG);
+    (gl.glActiveTexture)(GL_TEXTURE0);
+    (gl.glBindVertexArray)(VAO);
+    (gl.glUniform1i)(U[0], 0);
+    (gl.glUniform1f)(U[1], if cfg.grade { cfg.saturation } else { 1.0 });
+    (gl.glUniform1f)(U[2], if cfg.grade { cfg.lift } else { 0.0 });
+    (gl.glUniform1f)(U[3], if cfg.grade { cfg.gamma } else { 1.0 });
+    (gl.glUniform1f)(U[4], if cfg.grade { cfg.gain } else { 0.0 });
+    (gl.glUniform1f)(U[5], if cfg.vignette { 1.0 } else { 0.0 });
+    (gl.glUniform1f)(U[6], cfg.vignette_strength);
+    (gl.glUniform1f)(U[7], if cfg.grade { 1.0 } else { 0.0 });
+    (gl.glDrawArrays)(GL_TRIANGLE_STRIP, 0, 4);
+    (gl.glBindVertexArray)(0);
+    (gl.glUseProgram)(0);
+}
+
+
+unsafe extern "C" fn swap_hook(dpy: *mut c_void, surf: *mut c_void) -> u32 {
+    if !DISABLED.load(Ordering::Relaxed) {
+        if let Some(gl) = GL.as_ref() {
+            let cfg = load_config();
+            let n = FRAME.fetch_add(1, Ordering::Relaxed);
+            if n < 3 {
+                log::info!(
+                    "sls-mod: post pass frame {} grade={} vignette={} sat={}",
+                    n, cfg.grade, cfg.vignette, cfg.saturation
+                );
+            }
+            run_pass(gl, &cfg);
+        }
+    }
+    match ORIG_SWAP {
+        Some(f) => f(dpy, surf),
+        None => 0,
+    }
+}
+
+/// Install the swap hook. Safe to call twice; returns false if the pass could
+/// not be set up (the game then runs with no post-processing).
+pub fn install() -> bool {
+    if INSTALLED.load(Ordering::SeqCst) {
+        return true;
+    }
+    unsafe {
+        let gl = match Gl::load() {
+            Some(g) => g,
+            None => {
+                log::warn!("sls-mod: libGLESv2 not available, post pass off");
+                return false;
+            }
+        };
+        let sym = dlsym(std::ptr::null_mut(), b"eglSwapBuffers\0".as_ptr() as *const c_char);
+        if sym.is_null() {
+            log::warn!("sls-mod: eglSwapBuffers not found, post pass off");
+            return false;
+        }
+        let orig: SwapFn = std::mem::transmute(sym);
+        ORIG_SWAP = Some(orig);
+        GL = Some(gl);
+        match cleat::HookGuard::install(sym, swap_hook as *const c_void) {
+            Ok(_guard) => {
+                std::mem::forget(_guard);
+            }
+            Err(e) => {
+                log::warn!("sls-mod: swap hook failed: {}", e);
+                return false;
+            }
+        }
+        INSTALLED.store(true, Ordering::SeqCst);
+        log::info!("sls-mod: post pass installed on eglSwapBuffers");
+        true
+    }
+}
