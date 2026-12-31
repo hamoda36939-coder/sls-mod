@@ -95,6 +95,16 @@ fn num(v: &str, d: f32) -> f32 {
     v.trim().parse::<f32>().unwrap_or(d)
 }
 
+pub fn save_config(c: &Config) -> std::io::Result<()> {
+    let body = format!(
+        "enabled={}\ngrade={}\nbloom={}\nvignette={}\nsaturation={}\nlift={}\ngamma={}\ngain={}\nbloom_threshold={}\nbloom_strength={}\nvignette_strength={}\nstatus=1\n",
+        c.enabled as u8, c.grade as u8, c.bloom as u8, c.vignette as u8,
+        c.saturation, c.lift, c.gamma, c.gain,
+        c.bloom_threshold, c.bloom_strength, c.vignette_strength
+    );
+    std::fs::write(CFG_PATH, body)
+}
+
 pub fn load_config() -> Config {
     let mut c = Config::default();
     let text = match std::fs::read_to_string(CFG_PATH) {
@@ -637,10 +647,13 @@ unsafe fn bloom_render(gl: &Gl, cfg: &Config, base_tex: u32, w: i32, h: i32) -> 
     true
 }
 
+static mut OVERLAY: Option<crate::ui::Overlay> = None;
+static mut OVERLAY_TRIED: bool = false;
+
 unsafe extern "C" fn swap_hook(dpy: *mut c_void, surf: *mut c_void) -> u32 {
     if !DISABLED.load(Ordering::Relaxed) {
         if let Some(gl) = GL.as_ref() {
-            let cfg = load_config();
+            let mut cfg = load_config();
             let n = FRAME.fetch_add(1, Ordering::Relaxed);
             if n == 0 {
                 note("enabled", if cfg.enabled { "1" } else { "0" });
@@ -653,6 +666,13 @@ unsafe extern "C" fn swap_hook(dpy: *mut c_void, surf: *mut c_void) -> u32 {
                     "sls-mod: post pass frame {} grade={} vignette={} sat={}",
                     n, cfg.grade, cfg.vignette, cfg.saturation
                 );
+            }
+            if OVERLAY.is_none() && !OVERLAY_TRIED && n > 90 {
+                OVERLAY_TRIED = true;
+                OVERLAY = crate::ui::try_install();
+            }
+            if let Some(o) = OVERLAY.as_mut() {
+                o.tick(&mut cfg);
             }
             run_pass(gl, &cfg);
             if n == 0 {

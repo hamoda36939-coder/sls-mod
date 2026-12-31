@@ -8,6 +8,7 @@
 //!   /sdcard/Android/data/com.CheesecakeDev.StreamerLifeSimulator/files/slsmod.cfg
 
 mod gfx;
+mod ui;
 
 use cleat::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
