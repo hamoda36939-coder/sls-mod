@@ -5,7 +5,7 @@
 
 use jni::objects::{JObject, JValue};
 use jni::{JNIEnv, JavaVM};
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::os::raw::{c_char, c_int};
 
 extern "C" {
@@ -14,35 +14,49 @@ extern "C" {
 
 type GetVms = unsafe extern "C" fn(*mut *mut c_void, c_int, *mut c_int) -> c_int;
 
-static mut VM: Option<JavaVM> = None;
+/// The process VM, looked up once. jni::JavaVM is a transparent wrapper with no
+/// destructor, so rebuilding a handle from this pointer is safe and cheap.
+static mut VMP: *mut c_void = std::ptr::null_mut();
 
-unsafe fn vm_ptr() -> Option<*mut c_void> {
+unsafe fn find_vm() -> *mut c_void {
+    if !VMP.is_null() {
+        return VMP;
+    }
     let sym = dlsym(
         std::ptr::null_mut(),
         b"JNI_GetCreatedJavaVMs\0".as_ptr() as *const c_char,
     );
     if sym.is_null() {
-        return None;
+        return std::ptr::null_mut();
     }
     let f: GetVms = std::mem::transmute(sym);
     let mut vms: [*mut c_void; 1] = [std::ptr::null_mut()];
     let mut n: c_int = 0;
     let rc = f(vms.as_mut_ptr(), 1, &mut n);
     if rc != 0 || n < 1 || vms[0].is_null() {
-        return None;
+        return std::ptr::null_mut();
     }
-    Some(vms[0])
+    VMP = vms[0];
+    VMP
 }
 
-fn java_vm() -> Option<JavaVM> {
+/// Attach the calling thread for good (the render thread is long-lived) and hand
+/// back an env. None when there is no VM or the attach failed.
+fn attach() -> Option<(JavaVM, JNIEnv<'static>)> {
     unsafe {
-        if let Some(v) = (*std::ptr::addr_of!(VM)).as_ref() {
-            return Some(v.clone());
+        let p = find_vm();
+        if p.is_null() {
+            return None;
         }
-        let p = vm_ptr()?;
         let vm = JavaVM::from_raw(p as *mut jni::sys::JavaVM).ok()?;
-        VM = Some(vm.clone());
-        Some(vm)
+        let env = match vm.attach_current_thread_permanently() {
+            Ok(e) => e,
+            Err(e) => {
+                log::warn!("sls-mod: jni attach failed: {}", e);
+                return None;
+            }
+        };
+        Some((vm, env))
     }
 }
 
@@ -61,17 +75,10 @@ fn current_activity(env: &mut JNIEnv) -> Option<JObject<'static>> {
 
 /// Install the overlay with the given HTML. Returns false on any failure.
 pub fn init(html: &str) -> bool {
-    let vm = match java_vm() {
-        Some(v) => v,
+    let (_vm, mut env) = match attach() {
+        Some(x) => x,
         None => {
             log::warn!("sls-mod: no JavaVM, webview off");
-            return false;
-        }
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(e) => {
-            log::warn!("sls-mod: attach failed: {}", e);
             return false;
         }
     };
@@ -113,13 +120,9 @@ pub fn init(html: &str) -> bool {
 
 /// Show/hide the overlay.
 pub fn toggle() -> bool {
-    let vm = match java_vm() {
-        Some(v) => v,
+    let (_vm, mut env) = match attach() {
+        Some(x) => x,
         None => return false,
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(_) => return false,
     };
     let cls = match env.find_class("slsmod/SlsOverlay") {
         Ok(c) => c,
@@ -130,13 +133,9 @@ pub fn toggle() -> bool {
 
 /// True when the Java side says the view exists.
 pub fn ready() -> bool {
-    let vm = match java_vm() {
-        Some(v) => v,
+    let (_vm, mut env) = match attach() {
+        Some(x) => x,
         None => return false,
-    };
-    let mut env = match vm.attach_current_thread() {
-        Ok(e) => e,
-        Err(_) => return false,
     };
     let cls = match env.find_class("slsmod/SlsOverlay") {
         Ok(c) => c,
