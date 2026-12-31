@@ -16,20 +16,27 @@ import android.widget.FrameLayout;
  * the fallback HTML the native side passes in. Both load offline.
  */
 public final class SlsOverlay {
-    private static final String ASSET_DIR = "slsweb";
+    private static final String ASSET_DIR = "betgame";
     private static final String ASSET_PAGE = ASSET_DIR + "/index.html";
     private static final String ASSET_URL = "file:///android_asset/" + ASSET_PAGE;
 
     private static WebView wv = null;
     private static Activity act = null;
-    private static String lastHtml = null;
     private static String source = "none";
+    private static volatile boolean failed = false;
 
     private SlsOverlay() {}
 
-    /** "asset", "inline" or "none" - which page the view is showing. */
-    public static synchronized String source() {
-        return source;
+    /**
+     * 1 = asset page loaded, 2 = inline page loaded, 0 = no view or a load
+     * error. The native side reads this a moment after init, because the real
+     * work happens on the UI thread.
+     */
+    public static synchronized int state() {
+        if (wv == null || failed) return 0;
+        if ("asset".equals(source)) return 1;
+        if ("inline".equals(source)) return 2;
+        return 0;
     }
 
     private static boolean hasAssetPage(Activity a) {
@@ -67,9 +74,8 @@ public final class SlsOverlay {
         } catch (Throwable t) { }
     }
 
-    public static synchronized void init(final Activity a, final String html) {
+    public static synchronized void init(final Activity a) {
         act = a;
-        lastHtml = html;
         try {
             a.runOnUiThread(new Runnable() {
                 public void run() {
@@ -77,22 +83,26 @@ public final class SlsOverlay {
                         if (wv == null) {
                             WebView v = new WebView(a);
                             tune(v);
-                            int w = (int) (a.getResources().getDisplayMetrics().widthPixels * 0.92f);
-                            int h = (int) (a.getResources().getDisplayMetrics().heightPixels * 0.70f);
-                            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h);
-                            lp.gravity = Gravity.CENTER;
+                            v.setWebViewClient(new android.webkit.WebViewClient() {
+                                public void onReceivedError(WebView view, int code, String desc, String url) {
+                                    failed = true;
+                                }
+                            });
+                            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT);
+                            lp.gravity = Gravity.FILL;
                             a.addContentView(v, lp);
                             v.setVisibility(WebView.GONE);
                             wv = v;
                         }
                         if (hasAssetPage(a)) {
+                            failed = false;
                             wv.loadUrl(ASSET_URL);
                             source = "asset";
-                        } else if (html != null) {
-                            wv.loadDataWithBaseURL("https://slsmod.local/", html, "text/html", "utf-8", null);
-                            source = "inline";
                         } else {
                             source = "none";
+                            failed = true;
                         }
                     } catch (Throwable t) {
                         wv = null;
@@ -110,7 +120,7 @@ public final class SlsOverlay {
     public static synchronized void reload() {
         final Activity a = act;
         if (a == null) return;
-        init(a, lastHtml);
+        init(a);
     }
 
     /** true when the view exists. */

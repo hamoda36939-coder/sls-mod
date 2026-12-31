@@ -112,8 +112,9 @@ fn overlay_class<'a>(env: &mut JNIEnv<'a>, activity: &JObject) -> Option<JClass<
     env.find_class("slsmod/SlsOverlay").ok()
 }
 
-/// Install the overlay with the given HTML. Returns false on any failure.
-pub fn init(html: &str) -> bool {
+/// Install the overlay. The page itself comes from the APK assets, so nothing
+/// is passed from here. Returns false when the call could not be made.
+pub fn init() -> bool {
     let mut env = match attach() {
         Some(x) => x,
         None => {
@@ -135,16 +136,7 @@ pub fn init(html: &str) -> bool {
             return false;
         }
     };
-    let js = match env.new_string(html) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
-    let r = env.call_static_method(
-        cls,
-        "init",
-        "(Landroid/app/Activity;Ljava/lang/String;)V",
-        &[JValue::Object(&activity), JValue::Object(&js)],
-    );
+    let r = env.call_static_method(cls, "init", "(Landroid/app/Activity;)V", &[JValue::Object(&activity)]);
     match r {
         Ok(_) => {
             log::info!("sls-mod: webview init called");
@@ -174,40 +166,22 @@ pub fn toggle() -> bool {
     env.call_static_method(cls, "toggle", "()V", &[]).is_ok()
 }
 
-/// True when the Java side says the view exists.
-pub fn ready() -> bool {
+/// 1 = asset page loaded, 2 = inline page loaded, 0 = no view or it failed.
+pub fn state() -> i32 {
     let mut env = match attach() {
-        Some(x) => x,
-        None => return false,
+        Some(e) => e,
+        None => return 0,
     };
     let activity = match current_activity(&mut env) {
         Some(a) => a,
-        None => return false,
+        None => return 0,
     };
     let cls = match overlay_class(&mut env, &activity) {
         Some(c) => c,
-        None => return false,
+        None => return 0,
     };
-    env.call_static_method(cls, "ready", "()Z", &[])
+    env.call_static_method(cls, "state", "()I", &[])
         .ok()
-        .and_then(|v| v.z().ok())
-        .unwrap_or(false)
+        .and_then(|v| v.i().ok())
+        .unwrap_or(0)
 }
-
-/// Demo page: one button and a counter, to prove the mechanism on device.
-pub const DEMO_HTML: &str = r#"<!doctype html>
-<html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-body{font-family:sans-serif;background:#12161d;color:#e8eef7;display:flex;
-flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0}
-h1{font-size:22px;margin:0 0 18px}
-#n{font-size:64px;font-weight:700;color:#4fd1c5;margin:10px 0 22px}
-button{font-size:22px;padding:16px 34px;border-radius:12px;border:0;
-background:#4fd1c5;color:#08131a;font-weight:700}
-</style></head>
-<body>
-<h1>sls-mod webview</h1>
-<div id="n">0</div>
-<button onclick="document.getElementById('n').textContent=++c">TAP</button>
-<script>var c=0;</script>
-</body></html>"#;
